@@ -1,0 +1,179 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-scripts
+  namespace: postgres-minio
+data:
+  archive_command.sh: |
+    #!/bin/bash
+    # Archive command script for PostgreSQL WAL files to MinIO
+    
+    WAL_FILE=$1
+    WAL_PATH=$2
+    
+    # MinIO configuration
+    MINIO_ENDPOINT="http://minio-service:9000"
+    MINIO_BUCKET="postgres-backups"
+    MINIO_ACCESS_KEY="minioadmin"
+    MINIO_SECRET_KEY="minioadmin123"
+    
+    # Install mc (MinIO client) if not present
+    if ! command -v mc &> /dev/null; then
+        wget -q https://dl.min.io/client/mc/release/linux-amd64/mc -O /usr/local/bin/mc
+        chmod +x /usr/local/bin/mc
+    fi
+    
+    # Configure mc
+    mc alias set minio $MINIO_ENDPOINT $MINIO_ACCESS_KEY $MINIO_SECRET_KEY
+    
+    # Create bucket if it doesn't exist
+    mc mb minio/$MINIO_BUCKET 2>/dev/null || true
+    
+    # Upload WAL file
+    mc cp $WAL_PATH minio/$MINIO_BUCKET/wal/$WAL_FILE
+    
+    exit $?
+  
+  backup_database.sh: |
+    #!/bin/bash
+    # Full database backup script
+    
+    set -e
+    
+    # Configuration
+    BACKUP_DATE=$(date +%Y%m%d_%H%M%S)
+    BACKUP_FILE="postgres_backup_${BACKUP_DATE}.sql"
+    MINIO_ENDPOINT="http://minio-service:9000"
+    MINIO_BUCKET="postgres-backups"
+    MINIO_ACCESS_KEY="minioadmin"
+    MINIO_SECRET_KEY="minioadmin123"
+    
+    echo "Starting backup at $(date)"
+    
+    # Install mc if not present
+    if ! command -v mc &> /dev/null; then
+        wget -q https://dl.min.io/client/mc/release/linux-amd64/mc -O /usr/local/bin/mc
+        chmod +x /usr/local/bin/mc
+    fi
+    
+    # Configure mc
+    mc alias set minio $MINIO_ENDPOINT $MINIO_ACCESS_KEY $MINIO_SECRET_KEY
+    
+    # Create bucket if it doesn't exist
+    mc mb minio/$MINIO_BUCKET 2>/dev/null || true
+    
+    # Create database backup
+    pg_dump -h postgresql-service -U $POSTGRES_USER -d $POSTGRES_DB > /tmp/$BACKUP_FILE
+    
+    # Compress backup
+    gzip /tmp/$BACKUP_FILE
+    
+    # Upload to MinIO
+    mc cp /tmp/${BACKUP_FILE}.gz minio/$MINIO_BUCKET/full_backups/
+    
+    # Cleanup local file
+    rm /tmp/${BACKUP_FILE}.gz
+    
+    echo "Backup completed at $(date)"
+    
+    # Cleanup old backups (keep last 7 days)
+    CUTOFF_DATE=$(date -d '7 days ago' +%Y%m%d)
+    mc ls minio/$MINIO_BUCKET/full_backups/ | while read line; do
+        BACKUP_NAME=$(echo $line | awk '{print $NF}')
+        BACKUP_DATE_STR=$(echo $BACKUP_NAME | grep -o '[0-9]\{8\}' | head -1)
+        if [[ $BACKUP_DATE_STR < $CUTOFF_DATE ]]; then
+            echo "Removing old backup: $BACKUP_NAME"
+            mc rm minio/$MINIO_BUCKET/full_backups/$BACKUP_NAME
+        fi
+    done
+  
+  restore_database.sh: |
+    #!/bin/bash
+    # Database restore script
+    
+    set -e
+    
+    BACKUP_FILE=$1
+    
+    if [ -z "$BACKUP_FILE" ]; then
+        echo "Usage: $0 <backup_file_name>"
+        echo "Available backups:"
+        mc ls minio/postgres-backups/full_backups/
+        exit 1
+    fi
+    
+    # Configuration
+    MINIO_ENDPOINT="http://minio-service:9000"
+    MINIO_BUCKET="postgres-backups"
+    MINIO_ACCESS_KEY="minioadmin"
+    MINIO_SECRET_KEY="minioadmin123"
+    
+    echo "Starting restore from $BACKUP_FILE at $(date)"
+    
+    # Configure mc
+    mc alias set minio $MINIO_ENDPOINT $MINIO_ACCESS_KEY $MINIO_SECRET_KEY
+    
+    # Download backup file
+    mc cp minio/$MINIO_BUCKET/full_backups/$BACKUP_FILE /tmp/
+    
+    # Extract if compressed
+    if [[ $BACKUP_FILE == *.gz ]]; then
+        gunzip /tmp/$BACKUP_FILE
+        BACKUP_FILE=${BACKUP_FILE%.gz}
+    fi
+    
+    # Restore database
+    psql -h postgresql-service -U $POSTGRES_USER -d $POSTGRES_DB < /tmp/$BACKUP_FILE
+    
+    # Cleanup
+    rm /tmp/$BACKUP_FILE
+    
+    echo "Restore completed at $(date)"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: postgres-minio
+spec:
+  schedule: "0 2 * * *"  # Daily at 2 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: backup
+            image: postgres:15-alpine
+            env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_DB
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            command:
+            - /bin/bash
+            - /scripts/backup_database.sh
+            volumeMounts:
+            - name: backup-scripts
+              mountPath: /scripts
+          volumes:
+          - name: backup-scripts
+            configMap:
+              name: backup-scripts
+              defaultMode: 0755
+          restartPolicy: OnFailure

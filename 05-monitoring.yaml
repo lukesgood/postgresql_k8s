@@ -1,0 +1,161 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: monitoring-scripts
+  namespace: postgres-minio
+data:
+  health_check.sh: |
+    #!/bin/bash
+    # Comprehensive health check script
+    
+    echo "=== PostgreSQL & MinIO Health Check ==="
+    echo "Timestamp: $(date)"
+    echo
+    
+    # Check PostgreSQL connectivity
+    echo "1. PostgreSQL Connection Test:"
+    if pg_isready -h postgresql-service -p 5432 -U postgres; then
+        echo "✓ PostgreSQL is accepting connections"
+        
+        # Test database query
+        if psql -h postgresql-service -U $POSTGRES_USER -d $POSTGRES_DB -c "SELECT version();" > /dev/null 2>&1; then
+            echo "✓ PostgreSQL query test successful"
+        else
+            echo "✗ PostgreSQL query test failed"
+        fi
+    else
+        echo "✗ PostgreSQL connection failed"
+    fi
+    echo
+    
+    # Check MinIO connectivity
+    echo "2. MinIO Connection Test:"
+    if curl -s http://minio-service:9000/minio/health/live > /dev/null; then
+        echo "✓ MinIO is responding"
+        
+        # Test MinIO client operations
+        if mc alias set minio http://minio-service:9000 minioadmin minioadmin123 > /dev/null 2>&1; then
+            echo "✓ MinIO authentication successful"
+            
+            if mc ls minio/postgres-backups > /dev/null 2>&1; then
+                echo "✓ MinIO bucket access successful"
+            else
+                echo "! MinIO bucket not found (will be created on first backup)"
+            fi
+        else
+            echo "✗ MinIO authentication failed"
+        fi
+    else
+        echo "✗ MinIO connection failed"
+    fi
+    echo
+    
+    # Check disk usage
+    echo "3. Storage Usage:"
+    df -h | grep -E "(postgresql|minio)" || echo "Storage info not available"
+    echo
+    
+    # Check recent backups
+    echo "4. Recent Backups:"
+    if mc ls minio/postgres-backups/full_backups/ 2>/dev/null | tail -5; then
+        echo "✓ Backup files found"
+    else
+        echo "! No backup files found"
+    fi
+    echo
+    
+    echo "=== Health Check Complete ==="
+  
+  performance_check.sh: |
+    #!/bin/bash
+    # Performance monitoring script
+    
+    echo "=== Performance Metrics ==="
+    echo "Timestamp: $(date)"
+    echo
+    
+    # PostgreSQL performance metrics
+    echo "1. PostgreSQL Metrics:"
+    psql -h postgresql-service -U $POSTGRES_USER -d $POSTGRES_DB -c "
+    SELECT 
+        'Active Connections' as metric,
+        count(*) as value
+    FROM pg_stat_activity 
+    WHERE state = 'active';
+    
+    SELECT 
+        'Database Size' as metric,
+        pg_size_pretty(pg_database_size('$POSTGRES_DB')) as value;
+    
+    SELECT 
+        'Cache Hit Ratio' as metric,
+        round(
+            (sum(blks_hit) * 100.0 / sum(blks_hit + blks_read))::numeric, 2
+        ) || '%' as value
+    FROM pg_stat_database 
+    WHERE datname = '$POSTGRES_DB';
+    " 2>/dev/null || echo "PostgreSQL metrics unavailable"
+    echo
+    
+    # MinIO metrics
+    echo "2. MinIO Storage Usage:"
+    mc du minio/postgres-backups 2>/dev/null || echo "MinIO metrics unavailable"
+    echo
+    
+    echo "=== Performance Check Complete ==="
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: health-check
+  namespace: postgres-minio
+spec:
+  schedule: "*/15 * * * *"  # Every 15 minutes
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: health-check
+            image: postgres:15-alpine
+            env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_DB
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            command:
+            - /bin/bash
+            - -c
+            - |
+              # Install required tools
+              apk add --no-cache curl
+              wget -q https://dl.min.io/client/mc/release/linux-amd64/mc -O /usr/local/bin/mc
+              chmod +x /usr/local/bin/mc
+              
+              # Run health check
+              /scripts/health_check.sh
+            volumeMounts:
+            - name: monitoring-scripts
+              mountPath: /scripts
+          volumes:
+          - name: monitoring-scripts
+            configMap:
+              name: monitoring-scripts
+              defaultMode: 0755
+          restartPolicy: OnFailure
